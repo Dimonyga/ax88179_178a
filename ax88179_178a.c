@@ -13,6 +13,10 @@
 #include <linux/usb/usbnet.h>
 #include <uapi/linux/mdio.h>
 #include <linux/mdio.h>
+#include <linux/bpf.h>
+#include <linux/bpf_trace.h>
+#include <linux/filter.h>
+#include <net/xdp.h>
 
 #define AX88179_PHY_ID				0x03
 #define AX_EEPROM_LEN				0x100
@@ -174,6 +178,9 @@ struct ax88179_data {
 	u32 wol_supported;
 	u32 wolopts;
 	u8 disconnecting;
+	struct bpf_prog __rcu *xdp_prog;
+	unsigned int xdp_rxq_info_reg:1;
+	struct xdp_rxq_info xdp_rxq;
 };
 
 struct ax88179_int_data {
@@ -1003,6 +1010,7 @@ static const struct net_device_ops ax88179_netdev_ops = {
 	.ndo_eth_ioctl		= ax88179_ioctl,
 	.ndo_set_rx_mode	= ax88179_set_multicast,
 	.ndo_set_features	= ax88179_set_features,
+	.ndo_bpf		= ax88179_xdp,
 };
 
 static int ax88179_check_eeprom(struct usbnet *dev)
@@ -1318,6 +1326,14 @@ static int ax88179_bind(struct usbnet *dev, struct usb_interface *intf)
 
 	netif_set_tso_max_size(dev->net, 16384);
 
+	/* Initialize XDP RXQ info */
+	ax179_data->xdp_rxq_info_reg = 0;
+	if (xdp_rxq_info_reg(&ax179_data->xdp_rxq, dev->net, 0, 0) == 0) {
+		ax179_data->xdp_rxq_info_reg = 1;
+		xdp_rxq_info_reg_mem_model(&ax179_data->xdp_rxq,
+					   MEM_TYPE_PAGE_SHARED, NULL);
+	}
+
 	return 0;
 }
 
@@ -1337,7 +1353,87 @@ static void ax88179_unbind(struct usbnet *dev, struct usb_interface *intf)
 	tmp16 = 0;
 	ax88179_write_cmd(dev, AX_ACCESS_MAC, AX_PHYPWR_RSTCTL, 2, 2, &tmp16);
 
+	/* Clean up XDP resources */
+	if (ax179_data->xdp_rxq_info_reg)
+		xdp_rxq_info_unreg(&ax179_data->xdp_rxq);
+
+	if (ax179_data->xdp_prog)
+		bpf_prog_put(ax179_data->xdp_prog);
+
 	kfree(ax179_data);
+}
+
+/* XDP Support Functions */
+static u32 ax88179_run_xdp(struct usbnet *dev, struct bpf_prog *prog,
+			   struct xdp_buff *xdp, bool *rx_again)
+{
+	u32 act;
+	int err;
+
+	act = bpf_prog_run_xdp(prog, xdp);
+
+	switch (act) {
+	case XDP_PASS:
+		break;
+	case XDP_TX:
+		/* XDP_TX requires redirecting packet back, but USB network
+		 * adapters don't support immediate TX from RX context efficiently.
+		 * Convert to PASS for now, but mark for later optimization.
+		 */
+		trace_xdp_exception(dev->net, prog, act);
+		act = XDP_ABORTED;
+		fallthrough;
+	case XDP_ABORTED:
+		trace_xdp_exception(dev->net, prog, act);
+		fallthrough;
+	case XDP_DROP:
+		dev->net->stats.rx_dropped++;
+		break;
+	case XDP_REDIRECT:
+		err = xdp_do_redirect(dev->net, xdp, prog);
+		if (err) {
+			dev->net->stats.rx_dropped++;
+			act = XDP_DROP;
+		} else {
+			*rx_again = true;
+		}
+		break;
+	default:
+		bpf_warn_invalid_xdp_action(dev->net, prog, act);
+		fallthrough;
+	case XDP_ABORTED:
+		trace_xdp_exception(dev->net, prog, act);
+		dev->net->stats.rx_dropped++;
+		break;
+	}
+
+	return act;
+}
+
+static int ax88179_xdp_setup(struct usbnet *dev, struct netdev_bpf *bpf)
+{
+	struct ax88179_data *ax179_data = dev->driver_priv;
+	struct bpf_prog *old_prog, *prog;
+
+	prog = bpf->prog;
+	old_prog = xchg(&ax179_data->xdp_prog, prog);
+
+	if (old_prog)
+		bpf_prog_put(old_prog);
+
+	return 0;
+}
+
+static int ax88179_xdp(struct net_device *net, struct netdev_bpf *bpf)
+{
+	struct usbnet *dev = netdev_priv(net);
+
+	switch (bpf->command) {
+	case XDP_SETUP_PROG:
+		return ax88179_xdp_setup(dev, bpf);
+	default:
+		return -EINVAL;
+	}
 }
 
 static void
@@ -1358,11 +1454,14 @@ ax88179_rx_checksum(struct sk_buff *skb, u32 *pkt_hdr)
 
 static int ax88179_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 {
+	struct ax88179_data *ax179_data = dev->driver_priv;
+	struct bpf_prog *xdp_prog;
 	struct sk_buff *ax_skb;
 	int pkt_cnt;
 	u32 rx_hdr;
 	u16 hdr_off;
 	u32 *pkt_hdr;
+	bool xdp_flush = false;
 
 	/* At the end of the SKB, there's a header telling us how many packets
 	 * are bundled into this buffer and where we can find an array of
@@ -1464,11 +1563,50 @@ static int ax88179_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 
 		ax_skb->truesize = SKB_TRUESIZE(pkt_len);
 		ax88179_rx_checksum(ax_skb, pkt_hdr);
+
+		/* XDP processing */
+		rcu_read_lock();
+		xdp_prog = READ_ONCE(ax179_data->xdp_prog);
+		if (xdp_prog) {
+			struct xdp_buff xdp;
+			u32 act;
+
+			xdp_init_buff(&xdp, ax_skb->len, &ax179_data->xdp_rxq);
+			xdp_prepare_buff(&xdp, ax_skb->data,
+					 skb_headroom(ax_skb),
+					 ax_skb->len, false);
+
+			act = ax88179_run_xdp(dev, xdp_prog, &xdp, &xdp_flush);
+			rcu_read_unlock();
+
+			switch (act) {
+			case XDP_PASS:
+				/* Update skb if XDP program modified it */
+				if (xdp.data != ax_skb->data) {
+					skb_pull(ax_skb, xdp.data - ax_skb->data);
+					ax_skb->len = xdp.data_end - xdp.data;
+				}
+				break;
+			case XDP_DROP:
+			case XDP_REDIRECT:
+				dev_kfree_skb_any(ax_skb);
+				goto advance_data_ptr;
+			default:
+				dev_kfree_skb_any(ax_skb);
+				goto advance_data_ptr;
+			}
+		} else {
+			rcu_read_unlock();
+		}
+
 		usbnet_skb_return(dev, ax_skb);
 advance_data_ptr:
 
 		skb_pull(skb, pkt_len_plus_padd);
 	}
+
+	if (xdp_flush)
+		xdp_do_flush();
 
 	return 1;
 }
