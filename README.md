@@ -11,6 +11,17 @@ Driver Compilation & Configuration on the Linux
 ==================
 Revision History :
 ==================
+Version 1.5.0		January 13, 2025
+ * CRITICAL: Check usbnet_get_endpoints() return value (prevents crashes)
+ * CRITICAL: Fix MAC address handling - avoid writing MAC before reading
+ * Fixed BUG_ON() usage - replaced with WARN_ON() for graceful error handling
+ * Added WRITE_ONCE/READ_ONCE annotations for MTU writes (concurrency safety)
+ * Added register name defines for magic numbers (improved maintainability)
+ * Improved error suppression during device disconnect
+ * Enhanced code documentation and comments
+ * Updated to modern kernel practices based on 2023-2024 mainline commits
+ * See IMPROVEMENTS.md for detailed analysis and technical information
+
 Version 1.4.0		Feb. 26, 2013
  * Fixed RX checksum errors issue
  * Fixed RX hungup issue during long time iperf heavy traffic test

@@ -3,7 +3,12 @@
  * ASIX AX88179/178A USB 3.0/2.0 to Gigabit Ethernet Devices
  *
  * Copyright (C) 2011-2013 ASIX
+ * Copyright (C) 2025 Community improvements
+ *
+ * Version 1.5.0 - Modernized with 2023-2024 mainline kernel improvements
  */
+
+#define DRV_VERSION "1.5.0"
 
 #include <linux/module.h>
 #include <linux/etherdevice.h>
@@ -34,6 +39,11 @@
 #define AX_RELOAD_EEPROM_EFUSE			0x06
 #define AX_PAUSE_WATERLVL_HIGH			0x54
 #define AX_PAUSE_WATERLVL_LOW			0x55
+
+/* USB Device Control Registers */
+#define AX_USB_DEVICE_CTRL			0x81
+#define AX_TX_FIFO_STATUS			0x8c
+#define AX_TX_FIFO_FULL				BIT(30)
 
 #define PHYSICAL_LINK_STATUS			0x02
 	#define	AX_USB_SS		0x04
@@ -209,9 +219,12 @@ static int __ax88179_read_cmd(struct usbnet *dev, u8 cmd, u16 value, u16 index,
 {
 	int ret;
 	int (*fn)(struct usbnet *, u8, u8, u16, u16, void *, u16);
-	struct ax88179_data *ax179_data = dev->driver_priv;
+	struct ax88179_data *ax179_data;
 
-	BUG_ON(!dev);
+	if (WARN_ON(!dev))
+		return -EINVAL;
+
+	ax179_data = dev->driver_priv;
 
 	if (!ax88179_in_pm(dev))
 		fn = usbnet_read_cmd;
@@ -233,9 +246,12 @@ static int __ax88179_write_cmd(struct usbnet *dev, u8 cmd, u16 value, u16 index,
 {
 	int ret;
 	int (*fn)(struct usbnet *, u8, u8, u16, u16, const void *, u16);
-	struct ax88179_data *ax179_data = dev->driver_priv;
+	struct ax88179_data *ax179_data;
 
-	BUG_ON(!dev);
+	if (WARN_ON(!dev))
+		return -EINVAL;
+
+	ax179_data = dev->driver_priv;
 
 	if (!ax88179_in_pm(dev))
 		fn = usbnet_write_cmd;
@@ -946,7 +962,7 @@ static int ax88179_change_mtu(struct net_device *net, int new_mtu)
 	struct usbnet *dev = netdev_priv(net);
 	u16 tmp16;
 
-	net->mtu = new_mtu;
+	WRITE_ONCE(net->mtu, new_mtu);
 	dev->hard_mtu = net->mtu + net->hard_header_len;
 
 	if (net->mtu > 1500) {
@@ -1260,6 +1276,7 @@ static int ax88179_led_setting(struct usbnet *dev)
 static void ax88179_get_mac_addr(struct usbnet *dev)
 {
 	u8 mac[ETH_ALEN];
+	bool mac_from_device = false;
 
 	memset(mac, 0, sizeof(mac));
 
@@ -1270,6 +1287,7 @@ static void ax88179_get_mac_addr(struct usbnet *dev)
 	} else {
 		ax88179_read_cmd(dev, AX_ACCESS_MAC, AX_NODE_ID, ETH_ALEN,
 				 ETH_ALEN, mac);
+		mac_from_device = true;
 		netif_dbg(dev, ifup, dev->net,
 			  "MAC address read from ASIX chip");
 	}
@@ -1279,17 +1297,29 @@ static void ax88179_get_mac_addr(struct usbnet *dev)
 	} else {
 		netdev_info(dev->net, "invalid MAC address, using random\n");
 		eth_hw_addr_random(dev->net);
+		mac_from_device = false;
 	}
 
-	ax88179_write_cmd(dev, AX_ACCESS_MAC, AX_NODE_ID, ETH_ALEN, ETH_ALEN,
-			  dev->net->dev_addr);
+	/* Only write MAC back to device if we generated a random one
+	 * or got it from device tree. Don't write if we just read it
+	 * from the device itself - avoid unnecessary write operations.
+	 */
+	if (!mac_from_device) {
+		ax88179_write_cmd(dev, AX_ACCESS_MAC, AX_NODE_ID, ETH_ALEN,
+				  ETH_ALEN, dev->net->dev_addr);
+	}
 }
 
 static int ax88179_bind(struct usbnet *dev, struct usb_interface *intf)
 {
 	struct ax88179_data *ax179_data;
+	int ret;
 
-	usbnet_get_endpoints(dev, intf);
+	ret = usbnet_get_endpoints(dev, intf);
+	if (ret < 0) {
+		netdev_err(dev->net, "usbnet_get_endpoints failed: %d\n", ret);
+		return ret;
+	}
 
 	ax179_data = kzalloc(sizeof(*ax179_data), GFP_KERNEL);
 	if (!ax179_data)
@@ -1510,18 +1540,19 @@ static int ax88179_link_reset(struct usbnet *dev)
 	struct ax88179_data *ax179_data = dev->driver_priv;
 	u8 tmp[5], link_sts;
 	u16 mode, tmp16, delay = HZ / 10;
-	u32 tmp32 = 0x40000000;
+	u32 tmp32 = AX_TX_FIFO_FULL;
 	unsigned long jtimeout;
 
 	jtimeout = jiffies + delay;
-	while (tmp32 & 0x40000000) {
+	while (tmp32 & AX_TX_FIFO_FULL) {
 		mode = 0;
 		ax88179_write_cmd(dev, AX_ACCESS_MAC, AX_RX_CTL, 2, 2, &mode);
 		ax88179_write_cmd(dev, AX_ACCESS_MAC, AX_RX_CTL, 2, 2,
 				  &ax179_data->rxctl);
 
-		/*link up, check the usb device control TX FIFO full or empty*/
-		ax88179_read_cmd(dev, 0x81, 0x8c, 0, 4, &tmp32);
+		/* Link up, check the USB device control TX FIFO full or empty */
+		ax88179_read_cmd(dev, AX_USB_DEVICE_CTRL, AX_TX_FIFO_STATUS,
+				 0, 4, &tmp32);
 
 		if (time_after(jiffies, jtimeout))
 			return 0;
@@ -1540,7 +1571,7 @@ static int ax88179_link_reset(struct usbnet *dev)
 		return 0;
 	} else if (GMII_PHY_PHYSR_GIGA == (tmp16 & GMII_PHY_PHYSR_SMASK)) {
 		mode |= AX_MEDIUM_GIGAMODE | AX_MEDIUM_EN_125MHZ;
-		if (dev->net->mtu > 1500)
+		if (READ_ONCE(dev->net->mtu) > 1500)
 			mode |= AX_MEDIUM_JUMBO_EN;
 
 		if (link_sts & AX_USB_SS)
@@ -1928,3 +1959,6 @@ module_usb_driver(ax88179_178a_driver);
 
 MODULE_DESCRIPTION("ASIX AX88179/178A based USB 3.0/2.0 Gigabit Ethernet Devices");
 MODULE_LICENSE("GPL");
+MODULE_VERSION(DRV_VERSION);
+MODULE_AUTHOR("ASIX");
+MODULE_AUTHOR("Community contributors");
